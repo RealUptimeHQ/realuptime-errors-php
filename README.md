@@ -2,13 +2,13 @@
 
 Error tracking SDK for PHP and Laravel, zero runtime dependencies beyond
 `ext-json` and `ext-curl`: part of
-[RealUptime Errors](https://realuptime.io/error-tracking).
+[RealUptime Errors](https://realuptime.io/errors).
 
-This is a **mirror**. It is published from `errors-php` in the
-[realuptime monorepo](https://github.com/RealUptimeHQ/realuptime) by
-`scripts/publish-sdk-mirrors.mjs` and is not edited directly; open issues
-and PRs against this repo, but expect source changes to land here after
-they merge upstream.
+This is a **mirror**. Open issues here. Changes are made in our source
+repository and published to this one after each merge.
+
+The Free plan has 10,000 error events a month and needs no card:
+[plans and prices](https://realuptime.io/pricing).
 
 ## Install
 
