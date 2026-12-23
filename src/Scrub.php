@@ -55,12 +55,33 @@ final class Scrub
         'pw', 'pwd', 'passphrase', 'sig', 'signature', 'sid', 'otp',
     ];
 
-    /** name=value pairs (REA-1260): the value is scrubbed when the name hits
-     * KEY_DENYLIST. The value class spells out JavaScript's \s (so /u);
-     * KEY_VALUE_BYTES_RE is the same rule for input that is not valid UTF-8,
-     * ending values at ASCII whitespace only. */
-    private const KEY_VALUE_RE = '/([A-Za-z0-9_.\[\]-]{1,64})=([^&#;,"\'<>\t\n\x{0B}\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]+)/u';
-    private const KEY_VALUE_BYTES_RE = '/([A-Za-z0-9_.\[\]-]{1,64})=([^&#;,"\'<>\t\n\x0B\f\r ]+)/';
+    /** The named-value rule: see scrubNamed in errors-js/scrub.ts, whose
+     * steps and order this follows. It works on bytes, so text that is not
+     * valid UTF-8 gets it too; UNICODE_SPACE_RE is JavaScript's \s in UTF-8. */
+    private const WEAK_NAMES = ['auth', 'session', 'sig', 'signature', 'sid'];
+    private const ERROR_TAILS = ['error', 'errors', 'exception'];
+    private const MESSAGE_TAILS = [
+        'error', 'errors', 'exception', 'exceptions', 'warning', 'failure', 'failures', 'failed', 'expired',
+        'invalid', 'missing', 'required', 'rejected', 'denied', 'revoked', 'mismatch', 'malformed', 'unauthorized',
+        'unsupported', 'unknown', 'disabled', 'found',
+    ];
+    private const PROSE_WORDS = [
+        'null', 'none', 'nil', 'undefined', 'true', 'false', 'nan', 'string', 'number', 'boolean', 'bool', 'str',
+        'int', 'bytes', 'any', 'object', 'expired', 'invalid', 'missing', 'required', 'empty', 'blank', 'malformed',
+        'revoked', 'rejected', 'denied', 'failed', 'incorrect', 'wrong', 'mismatch', 'unexpected', 'unauthorized',
+        'unsupported', 'unknown', 'disabled', 'optional', 'not', 'no', 'is', 'are', 'was', 'has', 'have', 'must',
+        'should', 'cannot', 'can', 'could', 'may', 'the', 'a', 'an',
+    ];
+    private const SCHEMES = ['bearer', 'basic', 'negotiate', 'ntlm', 'token', 'apikey', 'jwt', 'dpop'];
+    private const PARAM_SCHEMES = ['digest', 'hawk', 'oauth', 'signature', 'aws4-hmac-sha256'];
+    private const PAIR_HEAD_RE = '/([A-Za-z0-9_.\[\]-]{1,64})(?![A-Za-z0-9_.\[\]-])(\\\\{0,7}["\'`])?([ \t]{0,32})(=>|:=|={1,3}|:)([ \t]{0,32})/';
+    private const QUOTE_OPEN_RE = '/\G(?:[bBuUrRfFnN]|[bB][rR]|[rR][bB]|(\\\\{1,7}))?["\'`]/';
+    private const SCHEME_RE = '/\G([A-Za-z0-9-]{1,20})[ \t]{1,32}/';
+    private const PORT_RE = '/\G[0-9]{1,5}(?:[^A-Za-z0-9]|\z)/';
+    private const PROSE_RE = '/\G([A-Za-z0-9_]{1,16})[.!?:)\]}]{0,8}(?=[\x00- \\\\&#;,"\'<>]|\z)/';
+    private const UNICODE_SPACE_RE = '/\G(?:\xC2\xA0|\xE1\x9A\x80|\xE2\x80[\x80-\x8A\xA8\xA9\xAF]|\xE2\x81\x9F|\xE3\x80\x80|\xEF\xBB\xBF)/';
+    private const WORD_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_';
+    private const BARE_STOPS = '&#;,"\'<>';
 
     private function __construct()
     {
@@ -76,7 +97,12 @@ final class Scrub
 
     public static function isKeyDenylisted(string $key): bool
     {
-        $segments = self::keySegments($key);
+        return self::segmentsDenylisted(self::keySegments($key));
+    }
+
+    /** @param list<string> $segments */
+    private static function segmentsDenylisted(array $segments): bool
+    {
         $count = count($segments);
         for ($i = 0; $i < $count; $i++) {
             $joined = '';
@@ -129,14 +155,303 @@ final class Scrub
         }, $out);
         $out = (string) preg_replace(self::HEX_RE, self::SCRUBBED, $out);
         $out = (string) preg_replace(self::BASE64_RE, self::SCRUBBED, $out);
-        $pair = static function (array $m): string {
-            return self::isKeyDenylisted($m[1]) ? $m[1] . '=' . self::SCRUBBED : $m[0];
-        };
-        $keyed = preg_replace_callback(self::KEY_VALUE_RE, $pair, $out);
-        if ($keyed === null) {
-            $keyed = preg_replace_callback(self::KEY_VALUE_BYTES_RE, $pair, $out);
+        return self::scrubNamed($out);
+    }
+
+    private static function scrubNamed(string $s): string
+    {
+        $out = '';
+        $last = 0;
+        $pos = 0;
+        while (preg_match(self::PAIR_HEAD_RE, $s, $m, PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL, $pos) === 1) {
+            $pos = $m[4][1] + strlen((string) $m[4][0]);
+            $span = self::namedValue($s, $m, $last);
+            if ($span === null) {
+                continue;
+            }
+            [$from, $to, $pos] = $span;
+            if ($to > $from) {
+                $out .= substr($s, $last, $from - $last) . self::SCRUBBED;
+                $last = $to;
+            }
         }
-        return (string) $keyed;
+        return $last === 0 ? $s : $out . substr($s, $last);
+    }
+
+    /**
+     * The value to replace and where to go on, or null when it is no pair.
+     *
+     * @param array<int, array{0: string|null, 1: int}> $m
+     * @return array{0: int, 1: int, 2: int}|null
+     */
+    private static function namedValue(string $s, array $m, int $last): ?array
+    {
+        $start = $m[1][1];
+        $value = $start + strlen((string) $m[0][0]);
+        $name = (string) $m[1][0];
+        $quoted = $m[2][0] !== null;
+        $spaced = $m[3][0] !== '' || $m[5][0] !== '';
+        $sep = $m[4][0];
+        $colon = $sep === ':';
+        $segments = self::keySegments($name);
+        if ($segments === ['key'] || $segments === ['id']) {
+            // "API key: x", "Session ID: x": the word before belongs to the name.
+            $from = max($last, $start - 17);
+            if (preg_match('/([A-Za-z]{1,16}) \z/', substr($s, $from, $start - $from), $word) === 1) {
+                array_unshift($segments, strtolower($word[1]));
+            }
+        }
+        if (!self::segmentsDenylisted($segments)) {
+            return null;
+        }
+        if (preg_match(self::QUOTE_OPEN_RE, $s, $open, 0, $value) === 1) {
+            if ($colon && !$quoted && in_array($segments[count($segments) - 1], self::ERROR_TAILS, true)) {
+                return null;
+            }
+            $from = $value + strlen($open[0]);
+            [$to, $next] = self::quotedEnd($s, $from, strlen($s), strlen($open[1] ?? ''), $s[$from - 1]);
+            return [$from, $to, $next];
+        }
+        $weak = false;
+        if ($colon) {
+            if (!$quoted) {
+                if (substr($s, $value, 1) === ':' || (!$spaced && substr($s, $value, 2) === '//')) {
+                    return null;
+                }
+                if (in_array($segments[count($segments) - 1], self::MESSAGE_TAILS, true)) {
+                    return null;
+                }
+                [$weak, $whole] = self::credentialIn($segments);
+                if (
+                    !$whole && !$spaced && strpbrk($name, '.-') !== false
+                    && preg_match(self::PORT_RE, $s, $port, 0, $value) === 1
+                ) {
+                    return null;
+                }
+            }
+        } elseif ($sep === '=>') {
+            if (!$quoted && $name[0] !== '[' && ($start === 0 || $s[$start - 1] !== ':')) {
+                return null;
+            }
+        } elseif ($spaced) {
+            return null;
+        }
+        $authorization = $segments[count($segments) - 1] === 'authorization';
+        $to = self::bareValueEnd($s, $start, $value, $quoted, $colon || $sep === '=>', $weak, $authorization);
+        return $to > $value ? [$value, $to, $to] : null;
+    }
+
+    /**
+     * Weak: only everyday words mark this name. Last: its last segment does.
+     *
+     * @param list<string> $segments
+     * @return array{0: bool, 1: bool}
+     */
+    private static function credentialIn(array $segments): array
+    {
+        $weak = true;
+        $last = false;
+        $count = count($segments);
+        for ($i = 0; $i < $count; $i++) {
+            $joined = '';
+            for ($j = $i; $j < $count; $j++) {
+                $joined .= $segments[$j];
+                if (in_array($joined, self::KEY_DENYLIST, true)) {
+                    $weak = $weak && in_array($joined, self::WEAK_NAMES, true);
+                    $last = $last || $j === $count - 1;
+                }
+            }
+        }
+        return [$weak, $last];
+    }
+
+    /** @return array{0: int, 1: int} */
+    private static function quotedEnd(string $s, int $i, int $size, int $slashes, string $quote): array
+    {
+        for ($run = 0; $i < $size; $i++) {
+            if ($s[$i] === '\\') {
+                $run++;
+                continue;
+            }
+            if ($s[$i] === $quote) {
+                if ($run < $slashes) {
+                    return [$i - $run, $i - $run];
+                }
+                $next = $i + 1 < $size ? $s[$i + 1] : '';
+                $word = $next !== '' && strpos(self::WORD_CHARS, $next) !== false;
+                if ($run % (2 * $slashes + 2) === $slashes && !$word) {
+                    if ($slashes !== 0 || $next !== $quote) {
+                        return [$i - $slashes, $i + 1];
+                    }
+                    $i++;
+                }
+            }
+            $run = 0;
+        }
+        return [$size, $size];
+    }
+
+    private static function groupEnd(string $s, int $i): int
+    {
+        $size = strlen($s);
+        $depth = 0;
+        $run = 0;
+        while ($i < $size) {
+            $c = $s[$i];
+            if ($c === '\\') {
+                $run++;
+                $i++;
+                continue;
+            }
+            if ($c === '(' || $c === '[' || $c === '{') {
+                $depth++;
+            } elseif ($c === ')' || $c === ']' || $c === '}') {
+                $depth--;
+                if ($depth === 0) {
+                    return $i + 1;
+                }
+            } elseif ($c === '"' || $c === "'" || $c === '`') {
+                $i = self::quotedEnd($s, $i + 1, $size, $run, $c)[1];
+                $run = 0;
+                continue;
+            }
+            $run = 0;
+            $i++;
+        }
+        return $size;
+    }
+
+    private static function bareEnd(string $s, int $i, bool $trim): int
+    {
+        $size = strlen($s);
+        $core = $i;
+        while ($i < $size) {
+            $c = $s[$i];
+            if (strpos(self::BARE_STOPS . " \t\n\v\f\r", $c) !== false) {
+                return $core;
+            }
+            if ($c === '(' || $c === '[' || $c === '{') {
+                $i = self::groupEnd($s, $i);
+            } else {
+                if (ord($c) >= 128 && preg_match(self::UNICODE_SPACE_RE, $s, $m, 0, $i) === 1) {
+                    return $core;
+                }
+                $i++;
+                if ($trim && strpos(')]}\\', $c) !== false) {
+                    continue;
+                }
+            }
+            $core = $i;
+        }
+        return $core;
+    }
+
+    private static function proseAt(string $s, int $i): bool
+    {
+        return preg_match(self::PROSE_RE, $s, $m, 0, $i) === 1
+            && in_array(strtolower($m[1]), self::PROSE_WORDS, true);
+    }
+
+    private static function weakAt(string $s, int $i): bool
+    {
+        if (substr($s, $i, strlen(self::SCRUBBED)) === self::SCRUBBED) {
+            return true;
+        }
+        $size = strlen($s);
+        $end = $i;
+        while ($end < $size && $end - $i < 64 && ord($s[$end]) > 32 && ord($s[$end]) < 128) {
+            if (strpos(self::BARE_STOPS, $s[$end]) !== false) {
+                break;
+            }
+            $end++;
+        }
+        $value = substr($s, $i, $end - $i);
+        return strlen($value) >= 6 && strpbrk($value, '0123456789+=') !== false
+            && preg_match(self::PORT_RE, $value) !== 1;
+    }
+
+    /** The end of an Authorization value: its line, or the quotes around it. */
+    private static function lineEnd(string $s, int $start, int $value, bool $quoted): int
+    {
+        $size = $value + strcspn($s, "\r\n", $value);
+        $before = $start > 0 && !$quoted ? $s[$start - 1] : '';
+        if ($before === '"' || $before === "'" || $before === '`') {
+            $slashes = 0;
+            while ($slashes < 7 && $start - 2 - $slashes >= 0 && $s[$start - 2 - $slashes] === '\\') {
+                $slashes++;
+            }
+            return self::quotedEnd($s, $value, $size, $slashes, $before)[0];
+        }
+        $run = 0;
+        $i = $value;
+        while ($i < $size) {
+            $c = $s[$i];
+            if ($c === '\\') {
+                $run++;
+                $i++;
+                continue;
+            }
+            if ($c === '"' || $c === "'" || $c === '`') {
+                $at = $i - $run;
+                if ($at > $value && (strpos(" \t,(=", $s[$at - 1]) === false || substr($s, $at - 2, 2) === '==')) {
+                    return $at;
+                }
+                $i = self::quotedEnd($s, $i + 1, $size, $run, $c)[1];
+                $run = 0;
+                continue;
+            }
+            $run = 0;
+            $i++;
+        }
+        return $size;
+    }
+
+    private static function tokenEnd(string $s, int $i, bool $colon): int
+    {
+        $end = self::bareEnd($s, $i, $colon);
+        if (
+            ($end === $i || $s[$end - 1] === '=')
+            && preg_match(self::QUOTE_OPEN_RE, $s, $open, 0, $end) === 1
+        ) {
+            $from = $end + strlen($open[0]);
+            return self::quotedEnd($s, $from, strlen($s), strlen($open[1] ?? ''), $s[$from - 1])[1];
+        }
+        return $end;
+    }
+
+    private static function bareValueEnd(
+        string $s,
+        int $start,
+        int $i,
+        bool $quoted,
+        bool $colon,
+        bool $weak,
+        bool $authorization
+    ): int {
+        if ($colon && self::proseAt($s, $i)) {
+            return $i;
+        }
+        if (preg_match(self::SCHEME_RE, $s, $m, 0, $i) === 1 && $i + strlen($m[0]) < strlen($s)) {
+            $scheme = strtolower($m[1]);
+            $at = $i + strlen($m[0]);
+            $params = in_array($scheme, self::PARAM_SCHEMES, true);
+            if ($params || in_array($scheme, self::SCHEMES, true)) {
+                if ($colon && self::proseAt($s, $at)) {
+                    return $i;
+                }
+                if ($authorization || $params) {
+                    return self::lineEnd($s, $start, $i, $quoted);
+                }
+                $end = self::tokenEnd($s, $at, $colon);
+                if ($end > $at) {
+                    return $end;
+                }
+            }
+        }
+        if ($authorization && $colon) {
+            return self::lineEnd($s, $start, $i, $quoted);
+        }
+        return $weak && !self::weakAt($s, $i) ? $i : self::bareEnd($s, $i, $colon);
     }
 
     /** A flat string map (tags, custom context, device, frame locals): a
