@@ -17,6 +17,9 @@ namespace RealUptime\Errors;
  *   - `key_revoked` (403) disables the SDK for the process lifetime after
  *     one log line naming the fix.
  *   - `rate_limited` (429) is transient: back off and keep the events.
+ *   - A batch that is too large (413, or over MAX_BATCH_BYTES before it is
+ *     sent) is halved until it fits. An event that is too large on its own
+ *     is dropped and counted, so the events behind it still arrive.
  *
  * PHP's request lifecycle is short-lived and synchronous (no persistent
  * background loop like Node's event loop or a Python thread), so delivery
@@ -40,6 +43,7 @@ final class Transport
     private $log;
 
     private float $backoffS = 0.0;
+    private int $batchSize = WireContract::MAX_EVENTS_PER_BATCH;
     private float $nextAttemptAt = 0.0;
     private float $pausedUntil = 0.0;
     private bool $disabled = false;
@@ -127,7 +131,7 @@ final class Transport
                 return;
             }
 
-            $events = $this->buffer->peekBatch(WireContract::MAX_EVENTS_PER_BATCH);
+            $events = $this->buffer->peekBatch($this->batchSize);
             $droppedClient = $this->buffer->takeDropped();
             $batch = [
                 'sdk' => WireContract::SDK_NAME . '/' . WireContract::SDK_VERSION,
@@ -135,8 +139,14 @@ final class Transport
                 'events' => $events,
             ];
 
+            $payload = (string) json_encode($batch);
+            if (strlen($payload) > WireContract::MAX_BATCH_BYTES) {
+                $this->shrinkOrDrop(count($events), $droppedClient);
+                continue;
+            }
+
             try {
-                $result = ($this->httpPost)($this->endpoint, (string) json_encode($batch));
+                $result = ($this->httpPost)($this->endpoint, $payload);
             } catch (\Throwable) {
                 $this->buffer->restoreDropped($droppedClient);
                 $this->backOff('network', 'cannot reach the ingest endpoint; buffering and retrying');
@@ -154,6 +164,7 @@ final class Transport
 
             if ($status >= 200 && $status < 300) {
                 $this->buffer->commit(count($events));
+                $this->batchSize = min($this->batchSize * 2, WireContract::MAX_EVENTS_PER_BATCH);
                 $this->backoffS = 0.0;
                 $this->nextAttemptAt = 0.0;
                 if (($body['overQuota'] ?? false) === true) {
@@ -204,10 +215,30 @@ final class Transport
                 continue;
             }
 
+            if ($status === 413) {
+                $this->shrinkOrDrop(count($events), $droppedClient);
+                continue;
+            }
+
             $this->buffer->restoreDropped($droppedClient);
             $this->backOff('transient', "ingest endpoint answered {$status}; buffering and retrying");
             return;
         }
+    }
+
+    private function shrinkOrDrop(int $count, int $droppedClient): void
+    {
+        $this->buffer->restoreDropped($droppedClient);
+        if ($count > 1) {
+            $this->batchSize = intdiv($count, 2);
+            return;
+        }
+        $this->buffer->commit($count);
+        $this->buffer->restoreDropped(1);
+        $this->logOnce(
+            'oversize',
+            'an event is too large for the ingest endpoint and was dropped; the events after it are still sent.',
+        );
     }
 
     private function pauseUntil(?string $resetsAt): void

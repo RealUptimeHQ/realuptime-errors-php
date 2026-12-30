@@ -24,6 +24,8 @@ final class WireContract
     public const MAX_BREADCRUMBS_PER_EVENT = 20;
     public const MAX_BREADCRUMB_DATA_ENTRIES = 10;
     public const BUFFER_MAX = 200;
+    /** The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go). */
+    public const MAX_BATCH_BYTES = 16 * 1024 * 1024;
 
     // v2 (REA-182) caps, mirrored from errors-js/types.ts.
     public const MAX_TAGS_PER_EVENT = 20;

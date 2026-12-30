@@ -388,6 +388,9 @@ final class Client
             'fingerprint' => $fingerprint,
             'breadcrumbs' => $breadcrumbs,
             'breadcrumbsDropped' => $this->breadcrumbsEvicted,
+            // Kept when a batch is sent again, so the intake can tell a
+            // repeat from a new event (REA-2348).
+            'eventId' => self::newEventId(),
         ];
 
         // v2 fields are emitted only when NON-EMPTY, so an integration that
@@ -416,6 +419,14 @@ final class Client
         }
 
         return $event;
+    }
+
+    private static function newEventId(): string
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr(ord($bytes[6]) & 0x0f | 0x40);
+        $bytes[8] = chr(ord($bytes[8]) & 0x3f | 0x80);
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
     }
 
     /**
