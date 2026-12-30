@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3 (2026-12-30)
+
+
+### Bug Fixes
+
+* **errors:** one event that is too large no longer blocks the ones after it (REA-2348)
+* **errors:** one event that is too large no longer blocks the ones after it (REA-2348)
+
 ## 0.1.2 (2026-12-23)
 
 
