@@ -20,5 +20,5 @@ has. Do not include secrets you do not need to share.
 
 ## Supported versions
 
-The latest release (this repository (Packagist has no tagged release yet)) receives security fixes. A fix ships as a new
+The latest release (Packagist (`realuptime/errors`)) receives security fixes. A fix ships as a new
 release.

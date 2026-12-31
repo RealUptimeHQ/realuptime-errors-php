@@ -6,8 +6,14 @@ namespace RealUptime\Errors\Tests\Laravel;
 
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Debug\ExceptionHandler as ExceptionHandlerContract;
+use Illuminate\Contracts\Events\Dispatcher as DispatcherContract;
+use Illuminate\Contracts\Queue\Job;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Foundation\Application;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\Looping;
+use Illuminate\Queue\SyncQueue;
 use PHPUnit\Framework\TestCase;
 use RealUptime\Errors\Client;
 use RealUptime\Errors\Laravel\CapturingExceptionHandler;
@@ -98,5 +104,108 @@ final class ErrorsServiceProviderTest extends TestCase
 
         $this->assertCount(1, $sent);
         $this->assertSame('boom', $sent[0]['events'][0]['message']);
+    }
+
+    /** @return \ArrayObject<int, array<string, mixed>> */
+    private function recordEvents(): \ArrayObject
+    {
+        $events = new \ArrayObject();
+        (new \ReflectionClass(Client::class))->getProperty('transport')->setValue(Client::instance(), new Transport(
+            'https://example.test/ingest',
+            httpPost: static function (string $url, string $body) use ($events): array {
+                foreach (json_decode($body, true)['events'] as $event) {
+                    $events[$event['message']] = $event['user']['id'] ?? null;
+                }
+                return ['status' => 200, 'body' => '{"accepted":1,"droppedOverQuota":0,"overQuota":false}'];
+            },
+            log: static function (): void {
+            },
+        ));
+        return $events;
+    }
+
+    private function runSyncJob(Application $app, \Closure $job): void
+    {
+        $app->instance('realuptime.test-job', new class ($job) {
+            public function __construct(private readonly \Closure $job)
+            {
+            }
+            public function fire(): void
+            {
+                ($this->job)();
+            }
+        });
+        $queue = new SyncQueue();
+        $queue->setContainer($app);
+        $queue->setConnectionName('sync');
+        $queue->push('realuptime.test-job');
+    }
+
+    public function testEveryOctaneRequestStartsWithACleanScope(): void
+    {
+        $app = $this->bootApp(['dsn' => 'https://example.test/ingest']);
+        $events = $this->recordEvents();
+        $client = Client::instance();
+        foreach (['RequestReceived', 'TaskReceived', 'TickReceived'] as $name) {
+            $client->setUser(['id' => 'alice']);
+            $app->make('events')->dispatch('Laravel\Octane\Events\\' . $name);
+            $client->captureMessage($name);
+        }
+        $client->flush();
+        $this->assertSame(['RequestReceived' => null, 'TaskReceived' => null, 'TickReceived' => null], $events->getArrayCopy());
+    }
+
+    public function testEveryWorkerJobStartsWithACleanScope(): void
+    {
+        $app = $this->bootApp(['dsn' => 'https://example.test/ingest']);
+        $events = $this->recordEvents();
+        $client = Client::instance();
+        $job = $this->createStub(Job::class);
+
+        $app->make('events')->dispatch(new JobProcessing('redis', $job));
+        $client->setUser(['id' => 'alice']);
+        $app->make('events')->dispatch(new JobFailed('redis', $job, new \RuntimeException('failed')));
+        $client->captureMessage('reported after the job');
+        $app->make('events')->dispatch(new Looping('redis', 'default'));
+        $client->captureMessage('between jobs');
+        $client->setUser(['id' => 'bob']);
+        $app->make('events')->dispatch(new JobProcessing('redis', $job));
+        $client->captureMessage('next job');
+        $client->flush();
+
+        $this->assertSame(
+            ['failed' => 'alice', 'reported after the job' => 'alice', 'between jobs' => null, 'next job' => null],
+            $events->getArrayCopy(),
+        );
+    }
+
+    public function testASyncJobGivesTheRequestItsScopeBack(): void
+    {
+        $app = $this->bootApp(['dsn' => 'https://example.test/ingest']);
+        $app->instance(DispatcherContract::class, $app->make('events'));
+        $events = $this->recordEvents();
+        $client = Client::instance();
+        $client->setUser(['id' => 'alice']);
+
+        $this->runSyncJob($app, static function () use ($client): void {
+            $client->captureMessage('inherited');
+            $client->setUser(['id' => 'bob']);
+        });
+        $client->captureMessage('after success');
+        try {
+            $this->runSyncJob($app, static function () use ($client): void {
+                $client->setUser(['id' => 'bob']);
+                throw new \RuntimeException('failed');
+            });
+            $this->fail('the job must throw');
+        } catch (\RuntimeException) {
+            $client->captureMessage('after failure');
+        }
+        $client->flush();
+
+        $this->assertSame(
+            ['inherited' => 'alice', 'after success' => 'alice', 'failed' => 'bob', 'after failure' => 'alice'],
+            $events->getArrayCopy(),
+        );
     }
 }

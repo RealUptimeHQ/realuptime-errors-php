@@ -6,7 +6,12 @@ namespace RealUptime\Errors\Laravel;
 
 use Illuminate\Contracts\Debug\ExceptionHandler as ExceptionHandlerContract;
 use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Queue\Events\JobAttempted;
 use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\Looping;
+use Illuminate\Queue\Jobs\SyncJob;
 use RealUptime\Errors\Client;
 
 /**
@@ -55,6 +60,7 @@ final class ErrorsServiceProvider extends \Illuminate\Support\ServiceProvider
 
         $this->decorateExceptionHandler($this->app);
         $this->listenForFailedJobs();
+        $this->isolateRequestsAndJobs();
 
         $this->publishes([
             __DIR__ . '/../../config/realuptime-errors.php' => $this->app->configPath('realuptime-errors.php'),
@@ -92,6 +98,37 @@ final class ErrorsServiceProvider extends \Illuminate\Support\ServiceProvider
                 tags: ['queue.connection' => $event->connectionName, 'queue.job' => $event->job->resolveName()],
             );
             $client->flush();
+        });
+    }
+
+    private function isolateRequestsAndJobs(): void
+    {
+        $events = $this->app->make('events');
+        $outer = new \WeakMap();
+
+        $events->listen([
+            'Laravel\Octane\Events\RequestReceived',
+            'Laravel\Octane\Events\TaskReceived',
+            'Laravel\Octane\Events\TickReceived',
+            Looping::class,
+        ], static function (): void {
+            Client::instance()?->startScope();
+        });
+
+        $events->listen(JobProcessing::class, static function (JobProcessing $event) use ($outer): void {
+            $client = Client::instance();
+            if ($client !== null && $event->job instanceof SyncJob) {
+                $outer[$event->job] = $client->swapScope();
+                return;
+            }
+            $client?->startScope();
+        });
+
+        $events->listen([JobProcessed::class, JobFailed::class, JobAttempted::class], static function (object $event) use ($outer): void {
+            if (isset($outer[$event->job])) {
+                Client::instance()?->swapScope($outer[$event->job]);
+                unset($outer[$event->job]);
+            }
         });
     }
 }

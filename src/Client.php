@@ -44,16 +44,9 @@ final class Client
     private ?array $device;
     private bool $includeLocalVariables;
 
-    /** @var array<int, array<string, mixed>> */
-    private array $breadcrumbs = [];
-    private int $breadcrumbsEvicted = 0;
-
-    /** @var array<string, string>|null */
-    private ?array $user = null;
-    /** @var array<string, string> */
-    private array $tags = [];
-    /** @var array<string, string> */
-    private array $context = [];
+    private Scope $shared;
+    /** @var \WeakMap<object, Scope> */
+    private \WeakMap $scopes;
 
     /** @param array<int, string> $allowFields */
     public function __construct(
@@ -72,6 +65,84 @@ final class Client
         $this->transport = $transport ?? new Transport($dsn);
         $this->device = $sendDeviceInfo ? self::detectDevice() : null;
         $this->includeLocalVariables = $includeLocalVariables;
+        $this->shared = new Scope();
+        $this->scopes = new \WeakMap();
+    }
+
+    /**
+     * Starts a clean scope: no user and no breadcrumbs, only the tags and
+     * context that were set before the first call. A worker that handles
+     * many requests or jobs in one process calls this at the start of each.
+     * The Laravel integration does so by itself. Never throws.
+     */
+    public function startScope(): void
+    {
+        $current = $this->scope();
+        $start = $current->start ?? $current;
+        $this->swapScope(new Scope($start->tags, $start->context, $start));
+    }
+
+    /** @internal */
+    public function swapScope(?Scope $next = null): Scope
+    {
+        $previous = $this->scope();
+        $next ??= clone $previous;
+        $coroutine = self::coroutineClass();
+        $next->startedAfterCoroutine = $coroutine === null ? 0 : (int) ($coroutine::stats()['coroutine_last_cid'] ?? 0);
+        $task = self::currentTask();
+        if ($task === null) {
+            $this->shared = $next;
+        } else {
+            $this->scopes[$task] = $next;
+        }
+        return $previous;
+    }
+
+    private function scope(): Scope
+    {
+        $task = self::currentTask();
+        return $task === null ? $this->shared : $this->scopes[$task] ??= $this->inheritedScope();
+    }
+
+    private function inheritedScope(): Scope
+    {
+        $coroutine = \Fiber::getCurrent() === null ? self::coroutineClass() : null;
+        $child = $coroutine === null ? PHP_INT_MAX : $coroutine::getCid();
+        $scope = $this->shared;
+        $id = $coroutine === null ? false : $coroutine::getPcid();
+        while (is_int($id) && $id > 0) {
+            $context = $coroutine::getContext($id);
+            if (!is_object($context)) {
+                break;
+            }
+            if (isset($this->scopes[$context])) {
+                $scope = $this->scopes[$context];
+                break;
+            }
+            $child = $id;
+            $id = $coroutine::getPcid($id);
+        }
+        if ($child > $scope->startedAfterCoroutine) {
+            return clone $scope;
+        }
+        $start = $scope->start ?? $scope;
+        return new Scope($start->tags, $start->context, $start);
+    }
+
+    private static function currentTask(): ?object
+    {
+        $coroutine = self::coroutineClass();
+        return \Fiber::getCurrent() ?? ($coroutine === null ? null : ($coroutine::getContext() ?: null));
+    }
+
+    private static function coroutineClass(): ?string
+    {
+        foreach (['Swoole\Coroutine', 'OpenSwoole\Coroutine'] as $class) {
+            if (class_exists($class, false)) {
+                return $class;
+            }
+        }
+        return null;
     }
 
     /**
@@ -136,6 +207,7 @@ final class Client
     public function addBreadcrumb(string $message, ?string $category = null, ?array $data = null): void
     {
         try {
+            $scope = $this->scope();
             $crumbData = null;
             if ($data !== null) {
                 $crumbData = [];
@@ -153,10 +225,10 @@ final class Client
                 'message' => self::clip($message, WireContract::MAX_STRING_LENGTH),
                 'data' => $crumbData,
             ];
-            $this->breadcrumbs[] = $crumb;
-            if (count($this->breadcrumbs) > WireContract::MAX_BREADCRUMBS_PER_EVENT) {
-                array_shift($this->breadcrumbs);
-                $this->breadcrumbsEvicted++;
+            $scope->breadcrumbs[] = $crumb;
+            if (count($scope->breadcrumbs) > WireContract::MAX_BREADCRUMBS_PER_EVENT) {
+                array_shift($scope->breadcrumbs);
+                $scope->breadcrumbsEvicted++;
             }
         } catch (\Throwable) {
             // never throw
@@ -164,8 +236,8 @@ final class Client
     }
 
     /**
-     * v2 (REA-182): sets the sticky identity applied to every subsequent
-     * event. null clears it (sign-out). Only id/email/username are
+     * v2 (REA-182): sets the sticky identity applied to every later event
+     * of the current scope (see startScope). null clears it (sign-out). Only id/email/username are
      * carried. email and username are "[scrubbed]" before serialization
      * unless the matching allowFields entry is set. Never throws.
      *
@@ -174,8 +246,9 @@ final class Client
     public function setUser(?array $user): void
     {
         try {
+            $scope = $this->scope();
             if ($user === null) {
-                $this->user = null;
+                $scope->user = null;
                 return;
             }
             $next = [];
@@ -184,7 +257,7 @@ final class Client
                     $next[$key] = self::clip($user[$key], WireContract::MAX_STRING_LENGTH);
                 }
             }
-            $this->user = $next !== [] ? $next : null;
+            $scope->user = $next !== [] ? $next : null;
         } catch (\Throwable) {
             // never throw
         }
@@ -196,18 +269,19 @@ final class Client
     public function setTag(string $key, ?string $value): void
     {
         try {
+            $scope = $this->scope();
             if ($key === '') {
                 return;
             }
             $name = self::clip($key, WireContract::MAX_CONTEXT_KEY_LENGTH);
             if ($value === null) {
-                unset($this->tags[$name]);
+                unset($scope->tags[$name]);
                 return;
             }
-            if (!isset($this->tags[$name]) && count($this->tags) >= WireContract::MAX_TAGS_PER_EVENT) {
+            if (!isset($scope->tags[$name]) && count($scope->tags) >= WireContract::MAX_TAGS_PER_EVENT) {
                 return;
             }
-            $this->tags[$name] = self::clip($value, WireContract::MAX_STRING_LENGTH);
+            $scope->tags[$name] = self::clip($value, WireContract::MAX_STRING_LENGTH);
         } catch (\Throwable) {
             // never throw
         }
@@ -230,8 +304,9 @@ final class Client
     public function setContext(string|array|null $key, ?string $value = null): void
     {
         try {
+            $scope = $this->scope();
             if ($key === null) {
-                $this->context = [];
+                $scope->context = [];
                 return;
             }
             if (is_array($key)) {
@@ -245,13 +320,13 @@ final class Client
             }
             $name = self::clip($key, WireContract::MAX_CONTEXT_KEY_LENGTH);
             if ($value === null) {
-                unset($this->context[$name]);
+                unset($scope->context[$name]);
                 return;
             }
-            if (!isset($this->context[$name]) && count($this->context) >= WireContract::MAX_CONTEXT_ENTRIES) {
+            if (!isset($scope->context[$name]) && count($scope->context) >= WireContract::MAX_CONTEXT_ENTRIES) {
                 return;
             }
-            $this->context[$name] = self::clip($value, WireContract::MAX_STRING_LENGTH);
+            $scope->context[$name] = self::clip($value, WireContract::MAX_STRING_LENGTH);
         } catch (\Throwable) {
             // never throw
         }
@@ -375,7 +450,8 @@ final class Client
         ?array $tags = null,
         ?array $context = null,
     ): array {
-        $breadcrumbs = $this->breadcrumbs !== [] ? array_values($this->breadcrumbs) : null;
+        $scope = $this->scope();
+        $breadcrumbs = $scope->breadcrumbs !== [] ? array_values($scope->breadcrumbs) : null;
 
         $event = [
             'occurredAt' => gmdate('Y-m-d\TH:i:s') . '.000Z',
@@ -387,7 +463,7 @@ final class Client
             'request' => $request,
             'fingerprint' => $fingerprint,
             'breadcrumbs' => $breadcrumbs,
-            'breadcrumbsDropped' => $this->breadcrumbsEvicted,
+            'breadcrumbsDropped' => $scope->breadcrumbsEvicted,
             // Kept when a batch is sent again, so the intake can tell a
             // repeat from a new event (REA-2348).
             'eventId' => self::newEventId(),
@@ -396,7 +472,7 @@ final class Client
         // v2 fields are emitted only when NON-EMPTY, so an integration that
         // never touches the v2 API keeps producing byte-identical v1
         // payloads.
-        $mergedUser = $this->user;
+        $mergedUser = $scope->user;
         if ($user !== null) {
             $mergedUser = array_merge($mergedUser ?? [], array_intersect_key($user, array_flip(['id', 'email', 'username'])));
         }
@@ -404,12 +480,12 @@ final class Client
             $event['user'] = $mergedUser;
         }
 
-        $mergedTags = array_merge($this->tags, self::boundedMap($tags ?? [], WireContract::MAX_TAGS_PER_EVENT));
+        $mergedTags = array_merge($scope->tags, self::boundedMap($tags ?? [], WireContract::MAX_TAGS_PER_EVENT));
         if ($mergedTags !== []) {
             $event['tags'] = $mergedTags;
         }
 
-        $mergedContext = array_merge($this->context, self::boundedMap($context ?? [], WireContract::MAX_CONTEXT_ENTRIES));
+        $mergedContext = array_merge($scope->context, self::boundedMap($context ?? [], WireContract::MAX_CONTEXT_ENTRIES));
         if ($mergedContext !== []) {
             $event['context'] = $mergedContext;
         }

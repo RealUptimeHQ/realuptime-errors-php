@@ -12,10 +12,10 @@ The Free plan has 10,000 error events a month and needs no card:
 
 ## Install
 
-Installs straight from GitHub today. Packagist has this package registered but no tagged release yet; this note disappears the day one ships.
+Installs from Packagist, which reads its versions from this repository's `vX.Y.Z` tags.
 
 ```bash
-composer require realuptime/errors:dev-main (add {"type": "vcs", "url": "https://github.com/RealUptimeHQ/realuptime-errors-php"} to "repositories" first)
+composer require realuptime/errors
 ```
 
 ## Usage
@@ -43,6 +43,23 @@ sees, plus every failed queue job, is captured automatically. See
 integration (exception handler decoration, the request-context
 middleware, and the queue `JobFailed` hook).
 
+### Workers that stay alive
+
+A worker that handles many requests or jobs in one process (RoadRunner,
+FrankenPHP worker mode, your own queue loop) calls
+`\RealUptime\Errors\Client::instance()?->startScope()` at the start of each
+one. Otherwise the user, tags, context and breadcrumbs of the last one are on
+the next one's events. Tags and context set before the first call stay on
+every event. Laravel's queue workers and Laravel Octane need no call. Each
+fiber, and each Swoole or OpenSwoole coroutine, has its own scope. Set tags
+for every request outside of coroutines, or in the coroutine that runs the
+server, not in `onWorkerStart`.
+
+A fiber or coroutine takes its copy of the scope around it when it first uses
+the client, not when it starts. One that goes on after its request or job must
+call `startScope()` and `setUser()` itself, first thing. Otherwise a
+coroutine's events can lack the user, and a fiber's can carry the next job's.
+
 ## What this SDK actually does
 
 - **Never throws out of a public method.** Every entry point catches
@@ -66,7 +83,7 @@ middleware, and the queue `JobFailed` hook).
 
 ## Version
 
-This mirror tracks SDK_VERSION `0.1.3` in `src/WireContract.php`, the
+This mirror tracks SDK_VERSION `0.1.4` in `src/WireContract.php`, the
 string every event actually carries on the wire.
 
 ## Running the tests

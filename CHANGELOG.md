@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4 (2026-12-31)
+
+
+### Bug Fixes
+
+* **errors:** cover upgraded connections, listeners and background coroutines with the request's scope
+* **errors:** keep startup tags in coroutines, nested middleware's user, and later connection errors apart
+* **errors:** keep user, tags, context and breadcrumbs per request and job in JavaScript, Go and PHP
+* **errors:** keep user, tags, context and breadcrumbs per request and job in JavaScript, Go and PHP
+
 ## 0.1.3 (2026-12-30)
 
 
@@ -24,9 +34,9 @@
 
 ## Changelog
 
-## Unreleased
+## 0.1.0
 
-No version has been published to Packagist or tagged yet. The package carries version 0.1.0 in its source. The first release will be listed here.
+The first version. It was not published to Packagist; the first version there is 0.1.3.
 
 ### Features
 
