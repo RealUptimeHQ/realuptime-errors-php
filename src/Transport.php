@@ -21,15 +21,19 @@ namespace RealUptime\Errors;
  *     sent) is halved until it fits. An event that is too large on its own
  *     is dropped and counted, so the events behind it still arrive.
  *
- * PHP's request lifecycle is short-lived and synchronous (no persistent
- * background loop like Node's event loop or a Python thread), so delivery
- * happens inline on enqueue() / flush(), using ext-curl with a short
- * timeout. A Laravel queue job hook (Laravel\QueueFailedJobHook) exists so
- * a slow ingest call never blocks a web request; see the README.
+ * PHP has no background thread. With `defer`, the default behind a web
+ * server, enqueue() only buffers and a shutdown function sends once the
+ * visitor has the whole response, or RequestEnd when the app ends its own
+ * shutdown function with exit. Without it enqueue() sends, for at most
+ * SEND_LIMIT_S, and backs off when nothing answers.
  */
 final class Transport
 {
     public const SEND_TIMEOUT_S = 10;
+    /** The longest one capture, or the end of a request, waits in all. */
+    public const SEND_LIMIT_S = 3;
+    /** The same where PHP can't finish the response first. */
+    public const UNFINISHED_LIMIT_S = 1;
     public const BACKOFF_START_S = 5;
     public const BACKOFF_MAX_S = 300;
 
@@ -49,20 +53,100 @@ final class Transport
     private bool $disabled = false;
     /** @var array<string, true> */
     private array $loggedKinds = [];
+    private bool $defer = false;
+    /** @var resource|null */
+    private $lastResort = null;
+    private float $deadline = 0.0;
 
     public function __construct(
         string $endpoint,
         ?callable $httpPost = null,
         ?callable $now = null,
         ?callable $log = null,
+        bool $defer = false,
     ) {
         $this->buffer = new EventBuffer();
         $this->endpoint = $endpoint;
         $this->httpPost = $httpPost ?? [$this, 'curlPost'];
         $this->now = $now ?? static fn (): float => microtime(true);
-        $this->log = $log ?? static function (string $message): void {
+        $this->log = $log ?? self::printLine(...);
+        if ($defer) {
+            $this->defer();
+        }
+    }
+
+    /** True where PHP ends with each request. */
+    public static function endsWithRequest(): bool
+    {
+        return !in_array(PHP_SAPI, ['cli', 'phpdbg', 'embed'], true) && !isset($_SERVER['FRANKENPHP_WORKER']);
+    }
+
+    /** AWS Lambda (Bref) and Google Cloud Run stop the process as soon as the
+     * visitor has the response, so nothing can be sent after it. */
+    private static function stopsAfterResponse(): bool
+    {
+        return getenv('AWS_LAMBDA_FUNCTION_NAME') !== false || getenv('K_SERVICE') !== false;
+    }
+
+    /** STDERR exists on the command line only. */
+    public static function printLine(string $message): void
+    {
+        if (defined('STDERR') && is_resource(STDERR)) {
             fwrite(STDERR, $message . "\n");
-        };
+            return;
+        }
+        error_log($message);
+    }
+
+    /** From now on enqueue() only buffers, where something can be sent later. */
+    public function defer(): void
+    {
+        if ($this->defer || self::stopsAfterResponse()) {
+            return;
+        }
+        $this->defer = true;
+        $this->lastResort ??= RequestEnd::call($this->finishRequest(...));
+        // Registered again from inside, to run after those of the app.
+        register_shutdown_function(function (): void {
+            register_shutdown_function($this->finishRequest(...));
+        });
+    }
+
+    private function finishRequest(): void
+    {
+        if (!$this->defer) {
+            return;
+        }
+        $this->defer = false;
+        if ($this->buffer->length() === 0) {
+            return;
+        }
+        $this->flush($this->finishResponse() ? self::SEND_LIMIT_S : self::UNFINISHED_LIMIT_S);
+    }
+
+    /** Hands the visitor the response and frees the session for their next
+     * request. False where the visitor has to wait for the end of PHP. */
+    private function finishResponse(): bool
+    {
+        try {
+            if (function_exists('session_status') && session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+        } catch (\Throwable) {
+            // a session handler of the app that fails
+        }
+        try {
+            foreach (['fastcgi_finish_request', 'litespeed_finish_request'] as $finish) {
+                if (function_exists($finish)) {
+                    ignore_user_abort(true);
+                    $finish();
+                    return true;
+                }
+            }
+        } catch (\Throwable) {
+            // the report still goes out
+        }
+        return !self::endsWithRequest();
     }
 
     /** @return array{status:int, body:string} */
@@ -77,13 +161,12 @@ final class Transport
             CURLOPT_POSTFIELDS => $body,
             CURLOPT_HTTPHEADER => ['content-type: application/json'],
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT => self::SEND_TIMEOUT_S,
-            CURLOPT_CONNECTTIMEOUT => self::SEND_TIMEOUT_S,
+            CURLOPT_NOSIGNAL => true,
+            CURLOPT_TIMEOUT_MS => max(1, (int) (($this->deadline - microtime(true)) * 1000)),
         ]);
         $response = curl_exec($ch);
         $errno = curl_errno($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($errno !== 0 || $response === false) {
             throw new \RuntimeException('curl error ' . $errno);
         }
@@ -110,12 +193,15 @@ final class Transport
             return;
         }
         $this->buffer->push($event);
-        $this->flush();
+        if (!$this->defer) {
+            $this->flush(self::SEND_LIMIT_S);
+        }
     }
 
-    /** Sends what is due. Never throws. */
-    public function flush(): void
+    /** Sends what is due, for at most $limitS seconds in all. Never throws. */
+    public function flush(float $limitS = self::SEND_TIMEOUT_S): void
     {
+        $this->deadline = microtime(true) + $limitS;
         try {
             $this->deliver();
         } catch (\Throwable $failure) {
@@ -128,6 +214,9 @@ final class Transport
         while ($this->buffer->length() > 0) {
             $now = ($this->now)();
             if ($this->disabled || $now < $this->nextAttemptAt || $now < $this->pausedUntil) {
+                return;
+            }
+            if (microtime(true) >= $this->deadline) {
                 return;
             }
 

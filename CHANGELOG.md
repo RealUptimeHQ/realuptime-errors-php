@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.5 (2027-01-01)
+
+
+### Bug Fixes
+
+* **errors-php:** leave an uncaught exception a crash
+* **errors:** deliver where a process ends without its exit hooks
+* **errors:** hide a base64 secret whole wherever its first sign stands
+* **errors:** hide a base64 secret with a plus sign whole
+* **errors:** hide a dotted token whole, and never send an empty text from PHP
+* **errors:** hide more secrets of well-known services before an error is sent
+* **errors:** hide more secrets of well-known services before an error is sent
+* **errors:** never hold a customer's app while a report is sent
+* **errors:** never hold a customer's app while a report is sent
+* **errors:** report crashes in Go, PHP, Python and Ruby once and leave them crashes
+* **errors:** share one exit limit and keep early startup errors
+
 ## 0.1.4 (2026-12-31)
 
 

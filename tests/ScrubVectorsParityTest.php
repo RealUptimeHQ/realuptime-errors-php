@@ -81,4 +81,83 @@ final class ScrubVectorsParityTest extends TestCase
         $this->assertLessThan(0.25, microtime(true) - $started);
         $this->assertSame(PREG_NO_ERROR, preg_last_error());
     }
+
+    /** @return array<string, mixed> */
+    private static function formats(): array
+    {
+        return json_decode((string) file_get_contents(self::vendoredPath()), true, flags: JSON_THROW_ON_ERROR)['secretFormats'];
+    }
+
+    /** @return iterable<array{string, string, string}> */
+    private static function values(): iterable
+    {
+        $formats = self::formats();
+        foreach ([...$formats['tokens'], ...$formats['addresses']] as $entry) {
+            foreach ($entry['values'] as [$head, $tail]) {
+                yield [$entry['name'], $head, $tail];
+            }
+        }
+    }
+
+    public function testCarriesExactlyTheSharedPatterns(): void
+    {
+        $formats = self::formats();
+        $this->assertSame($formats['before'], Scrub::SECRET_BEFORE);
+        $this->assertSame($formats['after'], Scrub::SECRET_AFTER);
+        $this->assertSame(array_column($formats['tokens'], 'pattern'), Scrub::SECRET_TOKENS);
+        $this->assertSame(array_column($formats['addresses'], 'pattern'), Scrub::SECRET_ADDRESSES);
+    }
+
+    public function testHidesEveryValueInEveryFrame(): void
+    {
+        $formats = self::formats();
+        $results = [];
+        foreach (self::values() as [$name, $head, $tail]) {
+            foreach ($formats['frames'] as $frame) {
+                $out = Scrub::scrubString(str_replace('{}', $head . $tail, $frame));
+                $left = [];
+                for ($i = 0; $i + 8 <= strlen($tail); $i++) {
+                    if (str_contains($out, substr($tail, $i, 8))) {
+                        $left[] = substr($tail, $i, 8);
+                    }
+                }
+                $this->assertSame([], $left, "$name in $frame");
+                $this->assertSame($out, Scrub::scrubString($out));
+                $results[] = $out;
+            }
+        }
+        $this->assertSame($formats['digest'], hash('sha256', implode("\n", $results)));
+    }
+
+    public function testHidesOneInEveryFieldOfAnEvent(): void
+    {
+        $formats = self::formats();
+        $template = json_encode($formats['event'], JSON_THROW_ON_ERROR);
+        $event = json_decode(str_replace('{}', implode('', $formats['tokens'][0]['values'][0]), $template), true);
+        $this->assertSame(json_decode(str_replace('{}', '[scrubbed]', $template), true), Event::scrub($event, []));
+    }
+
+    public function testLeavesOrdinaryTextAlone(): void
+    {
+        foreach (self::formats()['stays'] as $text) {
+            $this->assertSame($text, Scrub::scrubString($text));
+        }
+    }
+
+    public function testHidesATextThatPcreGivesUpOn(): void
+    {
+        $text = '-----BEGIN PRIVATE KEY----- ' . str_repeat('a-b ', 250000);
+        $this->assertSame('[scrubbed]', Scrub::scrubString($text));
+    }
+
+    public function testStaysFastOnALongTextMadeOfBeginnings(): void
+    {
+        foreach (self::values() as [$name, $head, $tail]) {
+            $hostile = substr(str_repeat($head . substr($tail, 0, 6), 400), 0, 4000);
+            $started = microtime(true);
+            Scrub::scrubString($hostile);
+            $this->assertLessThan(0.25, microtime(true) - $started, $name);
+            $this->assertSame(PREG_NO_ERROR, preg_last_error(), $name);
+        }
+    }
 }

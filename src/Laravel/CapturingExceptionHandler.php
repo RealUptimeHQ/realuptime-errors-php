@@ -14,18 +14,41 @@ use RealUptime\Errors\Client;
  * unaffected. `render()` and `renderForConsole()` pass straight through
  * unchanged; this class never decides what a response looks like, only
  * observes.
+ *
+ * Laravel fires JobFailed for a queue job's last attempt and then reports the
+ * same exception here. The first of the two captures it.
  */
 final class CapturingExceptionHandler implements ExceptionHandlerContract
 {
+    /** @var \WeakMap<\Throwable, true>|null */
+    private static ?\WeakMap $failedJobs = null;
+
     public function __construct(private readonly ExceptionHandlerContract $inner)
     {
+    }
+
+    /** False when a job that $e already ended has reported it. */
+    public static function firstJobToFail(\Throwable $e): bool
+    {
+        self::$failedJobs ??= new \WeakMap();
+        $first = !isset(self::$failedJobs[$e]);
+        self::$failedJobs[$e] = true;
+        return $first;
+    }
+
+    /** At the start of new work: the same exception object is a new error there. */
+    public static function forgetFailedJobs(): void
+    {
+        self::$failedJobs = null;
     }
 
     public function report(\Throwable $e): void
     {
         try {
             $client = Client::instance();
-            if ($client !== null && $this->shouldReport($e)) {
+            if (isset(self::$failedJobs[$e])) {
+                unset(self::$failedJobs[$e]);
+            } elseif ($client !== null && $this->shouldReport($e)) {
                 $client->captureException($e);
             }
         } catch (\Throwable) {

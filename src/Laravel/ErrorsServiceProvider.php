@@ -27,7 +27,8 @@ use RealUptime\Errors\Client;
  * hook this SDK ships): a job that exhausts its retries and fails is an
  * error the customer's queue worker process saw, and worker processes are
  * exactly the code paths a request/response exception handler never runs
- * for.
+ * for. Laravel's worker then reports the same exception through the handler
+ * above, which leaves it out.
  *
  * `RequestContextMiddleware` (registered separately, see the README) adds
  * the current request's method/path/route to whatever this provider
@@ -61,6 +62,7 @@ final class ErrorsServiceProvider extends \Illuminate\Support\ServiceProvider
         $this->decorateExceptionHandler($this->app);
         $this->listenForFailedJobs();
         $this->isolateRequestsAndJobs();
+        $this->sendAfterOctaneResponses();
 
         $this->publishes([
             __DIR__ . '/../../config/realuptime-errors.php' => $this->app->configPath('realuptime-errors.php'),
@@ -90,14 +92,31 @@ final class ErrorsServiceProvider extends \Illuminate\Support\ServiceProvider
     {
         $this->app->make('events')->listen(JobFailed::class, static function (JobFailed $event): void {
             $client = Client::instance();
-            if ($client === null) {
+            if ($client === null || !CapturingExceptionHandler::firstJobToFail($event->exception)) {
                 return;
             }
             $client->captureException(
                 $event->exception,
                 tags: ['queue.connection' => $event->connectionName, 'queue.job' => $event->job->resolveName()],
             );
-            $client->flush();
+        });
+    }
+
+    /** An Octane worker outlives its requests, so no shutdown function runs
+     * after each of them. */
+    private function sendAfterOctaneResponses(): void
+    {
+        $events = $this->app->make('events');
+        $events->listen('Laravel\Octane\Events\RequestReceived', static function (): void {
+            Client::instance()?->deferDelivery();
+        });
+        $events->listen([
+            'Laravel\Octane\Events\RequestTerminated',
+            'Laravel\Octane\Events\WorkerErrorOccurred',
+            'Laravel\Octane\Events\TaskTerminated',
+            'Laravel\Octane\Events\TickTerminated',
+        ], static function (): void {
+            Client::instance()?->flushAfterResponse();
         });
     }
 
@@ -112,10 +131,12 @@ final class ErrorsServiceProvider extends \Illuminate\Support\ServiceProvider
             'Laravel\Octane\Events\TickReceived',
             Looping::class,
         ], static function (): void {
+            CapturingExceptionHandler::forgetFailedJobs();
             Client::instance()?->startScope();
         });
 
         $events->listen(JobProcessing::class, static function (JobProcessing $event) use ($outer): void {
+            CapturingExceptionHandler::forgetFailedJobs();
             $client = Client::instance();
             if ($client !== null && $event->job instanceof SyncJob) {
                 $outer[$event->job] = $client->swapScope();

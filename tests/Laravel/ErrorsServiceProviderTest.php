@@ -208,4 +208,76 @@ final class ErrorsServiceProviderTest extends TestCase
             $events->getArrayCopy(),
         );
     }
+
+    /** @return \ArrayObject<int, string> every message that was sent */
+    private function recordMessages(): \ArrayObject
+    {
+        $messages = new \ArrayObject();
+        (new \ReflectionClass(Client::class))->getProperty('transport')->setValue(Client::instance(), new Transport(
+            'https://example.test/ingest',
+            httpPost: static function (string $url, string $body) use ($messages): array {
+                foreach (json_decode($body, true)['events'] as $event) {
+                    $messages[] = $event['message'];
+                }
+                return ['status' => 200, 'body' => '{}'];
+            },
+        ));
+        return $messages;
+    }
+
+    public function testAFailedWorkerJobIsReportedOnce(): void
+    {
+        $app = $this->bootApp(['dsn' => 'https://example.test/ingest']);
+        $messages = $this->recordMessages();
+        $events = $app->make('events');
+        $handler = $app->make(ExceptionHandlerContract::class);
+        $job = $this->createStub(Job::class);
+        $shared = new \RuntimeException('failed');
+
+        $events->dispatch(new JobProcessing('redis', $job));
+        $handler->report($shared);
+        $this->assertCount(1, $messages, 'an attempt that is tried again');
+        $events->dispatch(new JobProcessing('redis', $job));
+        $events->dispatch(new JobFailed('redis', $job, $shared));
+        $handler->report($shared);
+        $this->assertCount(2, $messages, 'the last attempt');
+        $handler->report($shared);
+        $this->assertCount(3, $messages, 'the same object reported again later');
+        foreach ([1, 2] as $ignored) {
+            $events->dispatch(new JobProcessing('redis', $job));
+            $events->dispatch(new JobFailed('redis', $job, $shared));
+        }
+        $this->assertCount(5, $messages, 'the same object thrown by two more jobs');
+        $events->dispatch(new JobProcessing('redis', $job));
+        $handler->report($shared);
+        $this->assertCount(6, $messages, 'the same object in a job that did not fail for good');
+    }
+
+    public function testAFailedSyncJobIsReportedOnce(): void
+    {
+        $app = $this->bootApp(['dsn' => 'https://example.test/ingest']);
+        $app->instance(DispatcherContract::class, $app->make('events'));
+        $messages = $this->recordMessages();
+        try {
+            $this->runSyncJob($app, fn () => $this->runSyncJob($app, static fn () => throw new \RuntimeException('failed')));
+            $this->fail('the job must throw');
+        } catch (\RuntimeException $e) {
+            $app->make(ExceptionHandlerContract::class)->report($e);
+        }
+
+        $this->assertSame(['failed'], $messages->getArrayCopy());
+    }
+
+    public function testOctaneSendsAfterTheResponse(): void
+    {
+        $app = $this->bootApp(['dsn' => 'https://example.test/ingest']);
+        $messages = $this->recordMessages();
+        foreach (['RequestTerminated', 'WorkerErrorOccurred'] as $i => $end) {
+            $app->make('events')->dispatch('Laravel\Octane\Events\RequestReceived');
+            Client::instance()->captureMessage($end);
+            $this->assertCount($i, $messages);
+            $app->make('events')->dispatch('Laravel\Octane\Events\\' . $end);
+            $this->assertCount($i + 1, $messages);
+        }
+    }
 }

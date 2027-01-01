@@ -15,9 +15,10 @@
  *     \RealUptime\Errors\Client::init(dsn: 'https://ingest.realuptime.io/api/errors/v1/ingest/rue_...');
  *     \RealUptime\Errors\install_exception_handler();
  *
- * Never throws: a failure while capturing or while calling the previous
- * handler is caught so this helper is never the thing that turns a
- * reportable error into an unreportable fatal.
+ * With no previous handler the exception is thrown again, so PHP prints its
+ * own message and ends with exit code 255, as it does without this helper.
+ * What the previous handler does, throwing included, is left as it is. Only a
+ * failure while capturing is caught.
  */
 
 declare(strict_types=1);
@@ -36,23 +37,16 @@ function install_exception_handler(): void
 
     $previous = set_exception_handler(static function (\Throwable $exception): void {
         try {
-            $client = Client::instance();
-            if ($client !== null) {
-                $client->captureException($exception);
-                $client->flush();
-            }
+            Client::instance()?->captureException($exception);
         } catch (\Throwable) {
             // never let capture crash the crash handler
         }
 
         $previous = $GLOBALS['__realuptime_errors_previous_handler'];
-        if ($previous !== null) {
-            try {
-                $previous($exception);
-            } catch (\Throwable) {
-                // the previous handler misbehaving is not this SDK's problem
-            }
+        if ($previous === null) {
+            throw $exception;
         }
+        $previous($exception);
     });
 
     $GLOBALS['__realuptime_errors_previous_handler'] = $previous;

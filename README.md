@@ -34,6 +34,30 @@ try {
 }
 ```
 
+`\RealUptime\Errors\install_exception_handler()` reports an exception nobody
+catches. PHP then prints its own message and ends with exit code 255, or your
+earlier exception handler runs. A fatal error such as running out of memory is
+not reported.
+
+### When a report is sent
+
+- Behind a web server a capture only adds the report to a buffer. When your
+  script and its shutdown functions have ended, the SDK gives the visitor the
+  whole response, closes the session and then sends, for at most 3 seconds.
+  That needs PHP-FPM, FrankenPHP or LiteSpeed. Under Apache's mod_php and PHP's
+  own web server the response can't be finished first: there the visitor of a
+  failing page waits until the report is sent, for at most 1 second. No other
+  visitor waits.
+- AWS Lambda (Bref) and Google Cloud Run stop PHP as soon as the visitor has the
+  response. There a capture sends at once, for at most 3 seconds.
+- On the command line a capture sends at once, for at most 3 seconds. After a
+  failure the next ones don't wait until a retry is due.
+- `flush()` sends what is buffered, for at most 10 seconds.
+- A worker of your own that answers requests from the command line (RoadRunner,
+  Swoole) or in FrankenPHP's worker mode calls `init(deferDelivery: true, ...)`
+  and then `flush()` after each response. Otherwise a capture sends before the
+  response. Laravel Octane needs no setup.
+
 ### Laravel
 
 The service provider auto-registers via Composer package discovery. Set
@@ -83,7 +107,7 @@ coroutine's events can lack the user, and a fiber's can carry the next job's.
 
 ## Version
 
-This mirror tracks SDK_VERSION `0.1.4` in `src/WireContract.php`, the
+This mirror tracks SDK_VERSION `0.1.5` in `src/WireContract.php`, the
 string every event actually carries on the wire.
 
 ## Running the tests

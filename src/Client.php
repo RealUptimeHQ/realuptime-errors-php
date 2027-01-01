@@ -57,12 +57,13 @@ final class Client
         bool $sendDeviceInfo = true,
         bool $includeLocalVariables = false,
         ?Transport $transport = null,
+        ?bool $deferDelivery = null,
     ) {
         $this->dsn = $dsn;
         $this->release = $release;
         $this->environment = $environment;
         $this->allowFields = $allowFields;
-        $this->transport = $transport ?? new Transport($dsn);
+        $this->transport = $transport ?? new Transport($dsn, defer: $deferDelivery ?? Transport::endsWithRequest());
         $this->device = $sendDeviceInfo ? self::detectDevice() : null;
         $this->includeLocalVariables = $includeLocalVariables;
         $this->shared = new Scope();
@@ -149,6 +150,10 @@ final class Client
      * Initializes the process-wide singleton. Safe to call twice (last call
      * wins). A missing DSN logs once and stays inert. Never throws.
      *
+     * $deferDelivery: true only buffers a capture until flush() or the end of
+     * PHP, false sends inside the capture. The default is true behind a web
+     * server and false on the command line and in FrankenPHP's worker mode.
+     *
      * @param array<int, string> $allowFields
      */
     public static function init(
@@ -158,15 +163,16 @@ final class Client
         array $allowFields = [],
         bool $sendDeviceInfo = true,
         bool $includeLocalVariables = false,
+        ?bool $deferDelivery = null,
     ): void {
         try {
             if ($dsn === '') {
-                fwrite(STDERR, "[realuptime-errors] init called without a dsn; error reporting is disabled.\n");
+                Transport::printLine('[realuptime-errors] init called without a dsn; error reporting is disabled.');
                 return;
             }
-            self::$instance = new self($dsn, $release, $environment, $allowFields, $sendDeviceInfo, $includeLocalVariables);
+            self::$instance = new self($dsn, $release, $environment, $allowFields, $sendDeviceInfo, $includeLocalVariables, null, $deferDelivery);
         } catch (\Throwable $failure) {
-            fwrite(STDERR, '[realuptime-errors] init failed: ' . $failure->getMessage() . "\n");
+            Transport::printLine('[realuptime-errors] init failed: ' . $failure->getMessage());
         }
     }
 
@@ -543,7 +549,7 @@ final class Client
             $this->transport->enqueue(Event::scrub($event, $this->allowFields));
         } catch (\Throwable $failure) {
             try {
-                fwrite(STDERR, '[realuptime-errors] captureException failed: ' . $failure->getMessage() . "\n");
+                Transport::printLine('[realuptime-errors] captureException failed: ' . $failure->getMessage());
             } catch (\Throwable) {
                 // never throw
             }
@@ -588,7 +594,7 @@ final class Client
         }
     }
 
-    /** Delivers anything buffered. Never throws. */
+    /** Delivers anything buffered, for at most 10 seconds. Never throws. */
     public function flush(): void
     {
         try {
@@ -596,5 +602,17 @@ final class Client
         } catch (\Throwable) {
             // never throw
         }
+    }
+
+    /** @internal Buffers captures from now on, see init()'s $deferDelivery. */
+    public function deferDelivery(): void
+    {
+        $this->transport->defer();
+    }
+
+    /** @internal flush() for a worker that has just sent its response. */
+    public function flushAfterResponse(): void
+    {
+        $this->transport->flush(Transport::SEND_LIMIT_S);
     }
 }

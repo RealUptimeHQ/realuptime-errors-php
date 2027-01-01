@@ -14,9 +14,11 @@ namespace RealUptime\Errors;
  * behavior. Runs BEFORE serialization so a sensitive value never transits
  * the wire.
  *
- * The five pattern rules, in the order they run over every scrubbed
- * string: JWT three-dot shape, prefixed secret keys, Luhn-valid card-shaped
- * digit runs, long hex runs (32+), long base64-ish runs (40+, no slash).
+ * The pattern rules, in the order they run over every scrubbed
+ * string: secrets of well-known services by their shape and the secret part
+ * of webhook addresses, JWT three-dot shape, prefixed secret keys, Luhn-valid
+ * card-shaped digit runs, long hex runs (32+), long base64-ish runs (40+, no
+ * slash), values named as a credential.
  *
  * Field removal (whole-value replacement) is a SEPARATE, explicit step
  * applied by Event::scrub(): removed headers (authorization,
@@ -42,7 +44,47 @@ final class Scrub
     private const CARD_RE = '/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/';
     private const HEX_RE = '/\b[0-9a-fA-F]{32,}\b/';
     private const BASE64_RE = '/(?<![A-Za-z0-9+_=-])[A-Za-z0-9+_-]{40,}={0,2}/';
-    private const URL_CREDS_RE = '#\b([a-zA-Z][a-zA-Z0-9+.-]{0,31})://[^\s/@:]+:[^\s/@]+@#';
+    private const URL_CREDS_RE = '#\b([a-zA-Z][a-zA-Z0-9+.-]{0,31})://[^\s/@:]*:[^\s/@]+@#';
+
+    /** The secrets known by their shape: secretFormats in scrub-vectors.json,
+     * which names each one and is compared with these lists by the tests.
+     * Change it there and in all five SDKs together. */
+    public const SECRET_BEFORE = '(^|[^A-Za-z0-9]|\\\\(?:[nrt]|u[0-9A-Fa-f]{4})|%(?:25)*[0-7][0-9A-Fa-f]|\\[[0-9;]{1,16}m)';
+    public const SECRET_AFTER = '[A-Za-z0-9+_-]*';
+    public const SECRET_TOKENS = [
+        'gh[pousr]_[A-Za-z0-9_-]{16,}(?:\\.[A-Za-z0-9_-]{16,}){0,2}|github_pat_[A-Za-z0-9_]{20,}',
+        'gl(?:pat|dt|rt|rtr|cbt|ptt|ft|imt|agent|oas|soat|ffct|wt)-[A-Za-z0-9_-]{16,}(?:\\.[A-Za-z0-9_-]{2,}){0,2}|GR1348941[A-Za-z0-9_-]{16,}',
+        'xox[a-z](?:\\.xox[a-z])?-(?:[A-Za-z0-9-]|\\[scrubbed\\]){6,}|x(?:app|wfp)-[0-9]-(?:[A-Za-z0-9-]|\\[scrubbed\\]){6,}',
+        '(?:bot)?[0-9]{8,12}(?::|%(?:25)*3[Aa])AA[A-Za-z0-9_-]{20,}',
+        '(?:[MNO][DTjz][AEIMQUYcgk][0-5w-z]){5,}[A-Za-z0-9]{0,4}\\.[A-Za-z0-9_-]{6}\\.[A-Za-z0-9_-]{20,}',
+        'AIza[A-Za-z0-9_-]{30,}|AQ\\.A[A-Za-z0-9_-]{20,}|ya29\\.[A-Za-z0-9_-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,}',
+        'sk-(?:ant|proj|svcacct|admin|None|or|lf)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}',
+        '(?:hf|r8|gsk)_[A-Za-z0-9]{30,}|(?:pplx|xai|csk)-[A-Za-z0-9]{30,}|(?:nvapi|tvly)-[A-Za-z0-9_-]{24,}|lsv2_(?:pt|sk)_[A-Za-z0-9_]{24,}|pcsk_[A-Za-z0-9_]{24,}',
+        '[spr]k_(?:live|test|prod|org)_[A-Za-z0-9_-]{8,}|(?:sub_)?whsec_[A-Za-z0-9_+/=-]{8,}',
+        'ru_(?:live|staff|client|ev|wb|scim)_[a-z_-]{0,60}[A-Z0-9][A-Za-z0-9_-]{7,}|ru[ae]_[0-9a-f]{8,}|hb_[a-z_-]{0,60}[A-Z0-9][A-Za-z0-9_-]{7,}',
+        '(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\\b|ABSK[A-Za-z0-9+/]{30,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=_-]{16,}',
+        '[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{30,}',
+        'cf(?:k|ut|at|oat|ast)_[A-Za-z0-9_-]{30,}|do[oprs]_v1_[0-9a-f]{30,}|fo1_[A-Za-z0-9_-]{30,}|fm[12][ar]?_(?:[A-Za-z0-9+/=]|\\[scrubbed\\]){20,}|HRKU-[A-Za-z0-9_-]{30,}|nf[a-z]_[A-Za-z0-9]{30,}|vc[a-z]_[A-Za-z0-9]{24,}|vercel_blob_rw_[A-Za-z0-9_]{20,}',
+        'sbp_[0-9a-f]{30,}|sb_secret_[A-Za-z0-9_-]{20,}|pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_=.-]{20,}|dapi[0-9a-f]{32}',
+        'shp[a-z]{2}_[A-Za-z0-9]{24,}|sq0[a-z]{3}-[A-Za-z0-9_-]{20,}|EAA[A-Za-z0-9_-]{40,}',
+        'SG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}|re_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,}|x(?:keysib|smtpsib)-[A-Za-z0-9-]{20,}|key-[0-9a-f]{32}',
+        'npm_[A-Za-z0-9]{30,}|pypi-AgE[A-Za-z0-9_-]{16,}|rubygems_[0-9a-f]{40,}|cio[A-Za-z0-9]{32}|oy2[a-z0-9]{43}|dckr_[a-z]{3}_[A-Za-z0-9_-]{20,}',
+        'lin_(?:api|oauth)_[A-Za-z0-9]{30,}|ntn_[A-Za-z0-9]{30,}|secret_[A-Za-z0-9]{40,}|AT(?:ATT|CTT)3[A-Za-z0-9_=-]{20,}|PMAK-[0-9a-f]{20,}-[0-9a-f]{20,}|NR(?:AK|II|AA|RA|BR)-[A-Za-z0-9_-]{20,}|sntry[a-z]_[A-Za-z0-9_+/=.-]{20,}|gl(?:sa|c)_[A-Za-z0-9_+/=]{30,}|hv[sbr]\\.[A-Za-z0-9_-]{20,}|dt0[a-z][0-9]{2}\\.[A-Za-z0-9]{20,}\\.[A-Za-z0-9]{20,}|pul-[0-9a-f]{40}|ops_eyJ[A-Za-z0-9+/=_-]{20,}|access-(?:sandbox|development|production)-[0-9a-f-]{20,}|FLWSECK(?:_TEST)?-[A-Za-z0-9-]{12,}|oauth:[a-z0-9]{30}',
+        'eyJ[A-Za-z0-9]{4,}\\.(?:eyJ[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]{4,}){1,3})',
+        '-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:[^-]*(?:-[^-]+)*-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|(?:[ \\t\\r\\n]|\\\\[nr])+(?:[A-Za-z0-9+/]{20,}|\\[scrubbed\\])(?:[A-Za-z0-9+/= \\t\\r\\n\\\\]|\\[scrubbed\\])*)',
+    ];
+    public const SECRET_ADDRESSES = [
+        '(hooks\\.slack\\.com(?:/|\\\\/|%(?:25)*2[Ff])(?:services|workflows|triggers)(?:/|\\\\/|%(?:25)*2[Ff]))(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){8,}',
+        '(discord(?:app)?\\.com/api/(?:v[0-9]{1,2}/)?webhooks/(?:[0-9]{5,20}|\\[scrubbed\\])/)[A-Za-z0-9_+-]{8,}',
+        '(webhook\\.office\\.com/webhookb2/)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){8,}',
+        '(hooks\\.zapier\\.com/hooks/(?:catch|standard)/|hook\\.[a-z0-9.]{2,12}\\.make\\.com/|maker\\.ifttt\\.com/[a-z/_0-9A-Z-]{1,80}/key/)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){8,}',
+        '(AccountKey=)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){20,}',
+        '([Bb]earer(?:[ +]|%20))(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){20,}',
+    ];
+    private const ADDRESS_HINTS = ['.com', 'AccountKey=', 'earer'];
+    private const KEEP_ADDRESS = '$1$2$3$4$5$6' . self::SCRUBBED;
+
+    private static ?string $tokens = null;
 
     /** Key-name denylist (REA-474): see errors-js/scrub.ts's
      * module doc for the full rationale. Matched against whole camelCase/
@@ -134,13 +176,20 @@ final class Scrub
         return $sum % 10 === 0;
     }
 
-    /** Applies the five pattern rules to one string. Pure; exported so the
+    /** Applies the pattern rules to one string. Pure; exported so the
      * vector tests can drive it directly. */
     public static function scrubString(string $value): string
     {
         $out = (string) preg_replace_callback(self::URL_CREDS_RE, static function (array $m): string {
             return $m[1] . '://' . self::SCRUBBED . '@';
         }, $value);
+        $out = preg_replace(self::tokens(), '${1}' . self::SCRUBBED, $out) ?? self::SCRUBBED;
+        foreach (self::ADDRESS_HINTS as $hint) {
+            if (str_contains($out, $hint)) {
+                $out = preg_replace('!(?:' . implode('|', self::SECRET_ADDRESSES) . ')!', self::KEEP_ADDRESS, $out) ?? self::SCRUBBED;
+                break;
+            }
+        }
         $out = (string) preg_replace(self::JWT_RE, self::SCRUBBED, $out);
         $out = (string) preg_replace(self::PREFIXED_KEY_RE, self::SCRUBBED, $out);
         $out = (string) preg_replace(self::AWS_KEY_RE, self::SCRUBBED, $out);
@@ -156,6 +205,11 @@ final class Scrub
         $out = (string) preg_replace(self::HEX_RE, self::SCRUBBED, $out);
         $out = (string) preg_replace(self::BASE64_RE, self::SCRUBBED, $out);
         return self::scrubNamed($out);
+    }
+
+    private static function tokens(): string
+    {
+        return self::$tokens ??= '!' . self::SECRET_BEFORE . '(?:' . implode('|', self::SECRET_TOKENS) . ')' . self::SECRET_AFTER . '!';
     }
 
     private static function scrubNamed(string $s): string
